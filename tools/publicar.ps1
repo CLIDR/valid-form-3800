@@ -22,20 +22,13 @@ $setup = Resolve-Path 'target\instalador\valid-form-3800-setup.exe'
 Write-Host "Instalador: $setup"
 if ($SoloInstalador) { return }
 
+# PATH del usuario recargado: winget agrega gh ahí y una consola ya abierta no lo ve.
+$env:Path += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+$gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
+if (-not $gh) { throw 'Falta GitHub CLI: winget install GitHub.cli, luego gh auth login' }
+& $gh auth status *> $null; if ($LASTEXITCODE) { throw 'Inicie sesion una vez con: gh auth login' }
 git push; if ($LASTEXITCODE) { throw 'Fallo git push' }
-# Misma credencial de GitHub que usa git push (Git Credential Manager).
-$token = ("protocol=https`nhost=github.com`n`n" | git credential fill | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
-if (-not $token) { throw 'No hay credencial de GitHub guardada en git' }
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
-$h = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'valid-form-3800-publicar' }
-$body = @{ tag_name = "v$version"; target_commitish = (git rev-parse HEAD); name = "v$version"; generate_release_notes = $true } | ConvertTo-Json
-$rel = Invoke-RestMethod -Method Post "https://api.github.com/repos/$repo/releases" -Headers $h -Body $body -ContentType 'application/json'
-try {
-    Invoke-RestMethod -Method Post "https://uploads.github.com/repos/$repo/releases/$($rel.id)/assets?name=valid-form-3800-setup.exe" -Headers $h -InFile $setup -ContentType 'application/octet-stream' | Out-Null
-} catch {
-    # Sin instalador la Release no sirve a las apps: se borra para poder reintentar con la misma version.
-    Invoke-RestMethod -Method Delete "https://api.github.com/repos/$repo/releases/$($rel.id)" -Headers $h | Out-Null
-    Invoke-RestMethod -Method Delete "https://api.github.com/repos/$repo/git/refs/tags/v$version" -Headers $h | Out-Null
-    throw "Fallo la subida del instalador: $_"
-}
-Write-Host "Publicada: $($rel.html_url)"
+# El instalador sube en la misma llamada: no queda una Release sin instalador.
+& $gh release create "v$version" $setup --repo $repo --target (git rev-parse HEAD) --title "v$version" --generate-notes
+if ($LASTEXITCODE) { throw 'Fallo gh release create' }
+Write-Host "Publicada v$version"
