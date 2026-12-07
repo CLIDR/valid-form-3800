@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod actualizar;
 mod crypto;
 mod db;
 mod import;
@@ -61,6 +62,9 @@ struct Principal {
     buscar: Entity<InputState>,
     filtro: Filtro,
     aviso: Option<String>,
+    /// Versión publicada más nueva que esta, si la hay.
+    nueva: Option<actualizar::Nueva>,
+    actualizando: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -68,7 +72,34 @@ impl Principal {
     fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let buscar = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar por RUC o razón social"));
         let subs = vec![cx.observe(&store, |_, _, cx| cx.notify()), cx.observe(&buscar, |_, _, cx| cx.notify())];
-        Self { store, buscar, filtro: Filtro::Todos, aviso: None, _subs: subs }
+        cx.spawn(async move |this, cx| {
+            let nueva = cx.background_executor().spawn(async { actualizar::buscar() }).await;
+            let _ = this.update(cx, |t, cx| {
+                t.nueva = nueva;
+                cx.notify();
+            });
+        })
+        .detach();
+        Self { store, buscar, filtro: Filtro::Todos, aviso: None, nueva: None, actualizando: false, _subs: subs }
+    }
+
+    fn actualizar(&mut self, nueva: actualizar::Nueva, cx: &mut Context<Self>) {
+        self.actualizando = true;
+        self.aviso = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { actualizar::instalar(&nueva) }).await;
+            let _ = this.update(cx, |t, cx| match r {
+                // El instalador necesita la app cerrada para reemplazar el .exe.
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    t.actualizando = false;
+                    t.aviso = Some(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn visibles(&self, cx: &App) -> Vec<db::Cliente> {
@@ -302,6 +333,16 @@ impl Render for Principal {
                         div()
                             .flex()
                             .gap_2()
+                            .when_some(self.nueva.clone(), |d, n| {
+                                d.child(
+                                    Button::new("actualizar")
+                                        .primary()
+                                        .icon(IconName::Download)
+                                        .label(if self.actualizando { "Descargando…".to_string() } else { format!("Actualizar a {}", n.version) })
+                                        .disabled(self.actualizando || procesando) // no cortar una consulta en curso
+                                        .on_click(cx.listener(move |t, _, _, cx| t.actualizar(n.clone(), cx))),
+                                )
+                            })
                             .child(Button::new("nuevo").icon(IconName::Plus).label("Nuevo cliente").on_click(cx.listener(|t, _, _, cx| registro::abrir(t.store.clone(), None, cx))))
                             .child(Button::new("importar").icon(IconName::Upload).label("Importar Excel").on_click(cx.listener(|t, _, _, cx| importar::abrir(t.store.clone(), cx)))),
                     ),
